@@ -18,7 +18,7 @@ writer = csv.writer(file_angles, delimiter=",", escapechar=" ", quoting=csv.QUOT
 #No timeout specified; program will wait until all serial data is received from Arduino
 #Port description will vary according to operating system. Linux will be in the form /dev/ttyXXXX
 #Windows and MAC will be COMX
-ser = serial.Serial("/dev/ttyACM2")
+ser = serial.Serial("/dev/ttyACM1")
 ser.flushInput()
 
 #Write out a single character encoded in utf-8; this is defalt encoding for Arduino serial comms
