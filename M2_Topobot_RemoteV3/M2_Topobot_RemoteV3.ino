@@ -1,8 +1,27 @@
-// IMU should update Euler angles as fast as possible autonomously,
-// and then every second or so, send the Euler angles over RF to the PC arduino.
-// The motors should either run forward or backward continuously, or pivot 180 degrees.
-// While pivoting, IMU should update, but transmissions should pause.
-// Anything printed to Serial gets transmitted to PC arduino
+/*
+ * 1. On each main loop, check if a wireless message has been received via Serial. 
+ *    The only special message is joystick messages prefixed by "J:".
+ *    Change topobot motor state in response to this message. 
+ * 2. Motor can be in states 0-4. 
+ *    0(Stationary) means both motor PWM (i.e. speeds) get set to 0.
+ *    1(Forward)/2(Backward) means both motor PWM are set to maximum while 
+ *    input 1 is opposite of input 2, and 
+ *    right motors's inputs are the opposite of left motors's since it is mirrored.
+ *    3(Pivot Cwise)/4(pivot CCwise) means one wheel breaks while the other drives forward.
+ * 3. Euler angles should be updated as fast as possible for maximum accuracy. 
+ *    Set find_loop_time = True to find this rate.
+ *    Angles from accel determined via trig; angles from gyro via integration.
+ *    Angles from both are combined by complimentary filter that 
+ *    trusts gyro in short term and accel in long term to 
+ *    benefit from strengths and mitigate weaknesses of each. 
+ *    At a slower rate, the angles are transmitted over XBee, 
+ *    but only if topobot is moving in a straight line. 
+ * 4. When moving in a straight line, transmit Euler angles via Serial in the form of 
+ *    "E:P,R,Y\n" where P,R,Y are Euler angles rounded to 2 decimal places.
+ *    If topobot not traveling in a straight line, instead transmit
+ *    "E:0.0,0.0,0.0\n".
+ */
+
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
 #include <Wire.h>
@@ -10,12 +29,12 @@
 Adafruit_MPU6050 mpu;
 
 // Pinouts for motors.
-const byte pin_motor1_in1   = 2;
-const byte pin_motor1_speed = 5;
-const byte pin_motor1_in2   = 4;
-const byte pin_motor2_in1   = 3;
-const byte pin_motor2_speed = 11;
-const byte pin_motor2_in2   = 6;
+const byte pin_motor1_in1   = 2;  // to HBridge input 1
+const byte pin_motor1_speed = 5;  // to HBridge enable A
+const byte pin_motor1_in2   = 4;  // to HBridge input 2
+const byte pin_motor2_in1   = 3;  // to HBridge input 3
+const byte pin_motor2_speed = 11; // to HBridge enable B
+const byte pin_motor2_in2   = 6;  // to HBridge input 4
 
 // Pinouts for i2c communication with imu to calculate Euler angles
 const byte pin_i2c_data = A4; // DO NOT CHANGE: i2c is hardwired to these pins on arduino uno
@@ -23,31 +42,31 @@ const byte pin_i2c_clck = A5;
 
 // GLOBAL VARS
 struct Motor {
-  byte in1, in2, spd;
+  byte in1, in2, spd;  
 };
-const Motor motor_left = {pin_motor1_in1, pin_motor1_in2, pin_motor1_speed};   // store motor pins in struct
+// store motor pins in struct. Simplifies function calls to pass all pins as a single pointer. 
+const Motor motor_left = {pin_motor1_in1, pin_motor1_in2, pin_motor1_speed};   
 const Motor motor_right = {pin_motor2_in1, pin_motor2_in2, pin_motor2_speed};
 
-bool topobot_pivoting = false; // obsoleted unless I can get autopivot working
-bool topobot_traveling = false; // if topoboat moving straight, transmit angles over xbee.
+byte joy_direc; // Joystick position received from xbeeReceive()
+
+bool topobot_traveling = false; // if topobot moving straight, transmit angles over xbee.
 
 const int imu_update_rate = 4000;  // Microseconds between updating angles from imu. Should be as fast as possible, use find_loop_time=true to determine it.
 unsigned long imu_previous_time = 0; // ulong provides 70min before overflow ulonglong is bad since micros() overflows after 70min, so would get locked out of update conditional
 const unsigned long imuTx_update_rate = 1000000;  // Microseconds between transmitting current Euler angles.
 unsigned long imuTx_previous_time = 0;
 
-float imu_pitch = 0; // The measured angle after filtering. Gets updated every imu loop. (nose up/down)
-float imu_roll = 0;  // The measured angle after filtering. Gets updated every imu loop. (axial rotation)
+// Angles updated every imu_update_rate µs and transmited over xbee every imuTx_update_rate µs
+float imu_pitch = 0; // The measured angle after filtering. (nose up/down)
+float imu_roll = 0;  // The measured angle after filtering. (spinal rotation)
 float imu_yaw = 0;   // Without magnetometer, we only have gyro, so drifts over time. (heading)
 int gyro_bias_x = 0, gyro_bias_y = 0, gyro_bias_z = 0; // initialize with calibrateGyro in setup.
 
-// Determine time for each loop. For debug purposes only.
+// Determine time for each loop. For debug/optimization purposes only.
 long start = 0;
-short elapsed = 0;   // Use this to find a max loop time, and imu_update_rate should always be greater
+short elapsed = 0;   // imu_update_rate should be slightly greater than this value
 bool find_loop_time = false;
-
-//int joy_x, joy_y; // Joystick position received from xbeeReceive()
-byte joy_direc;
 
 void setup() {
   // Initialize Serial
@@ -56,28 +75,28 @@ void setup() {
   Serial.println("R:Remote arduino power on.");
 
   // Configure motor pins
-  pinMode(pin_motor1_in1, OUTPUT);
+  pinMode(pin_motor1_in1,   OUTPUT);
   pinMode(pin_motor1_speed, OUTPUT);
-  pinMode(pin_motor1_in2, OUTPUT);
-  pinMode(pin_motor2_in1, OUTPUT);
+  pinMode(pin_motor1_in2,   OUTPUT);
+  pinMode(pin_motor2_in1,   OUTPUT);
   pinMode(pin_motor2_speed, OUTPUT);
-  pinMode(pin_motor2_in2, OUTPUT);
+  pinMode(pin_motor2_in2,   OUTPUT);
 
   // Configure imu through i2c write commands
   Serial.println("R:Configuring imu...");
   if (!mpu.begin()) {
-    Serial.println("R:Failed to find MPU6050 IMU. Connect IMU then reset."); // This error msg doesnt seem to print when it should
+    // Error message never prints. Seems like there is no easy way to enforce a timeout...
+    Serial.println("R:Failed to find MPU6050 IMU. Connect IMU then reset."); 
     while (1) {delay(10);} // Trap execution if IMU not working
   }
   mpu.setAccelerometerRange(MPU6050_RANGE_2_G); // Possible values: 2 4 8 16
-  mpu.setGyroRange(MPU6050_RANGE_250_DEG); // Possible values: 250 500 1000 2000
+  mpu.setGyroRange(MPU6050_RANGE_250_DEG);      // Possible values: 250 500 1000 2000
   // Lower bandpass values results in smoother data but longer acquisition time. Low values seem negligable on acq time
-  mpu.setFilterBandwidth(MPU6050_BAND_5_HZ); // Possibly values 5 10 21 44 94, higher is pointless
+  mpu.setFilterBandwidth(MPU6050_BAND_5_HZ);    // Possibly values 5 10 21 44 94, higher is pointless
   Serial.println("R:IMU configuration complete!");
   calibrateGyro(1000, true);
   Serial.println("R:IMU gyro calibration complete!");
 }
-
 
 void loop() {
   unsigned long current_time;
@@ -95,54 +114,58 @@ void loop() {
   // add or (current_time - imuTx_previous_time < 0) if runtime beyond 70min desired (when micros() overflows)
   if (current_time - imuTx_previous_time >= imuTx_update_rate) {
     imuTx_previous_time = current_time;
-    if (1) {xbeeTransmit();} // Transmit Euler angles while topobot moving straight
+    xbeeTransmit(); // Transmit Euler angles while topobot moving straight
   }
 
   if (find_loop_time) {
-    Serial.print((micros() - current_time)); Serial.println(" microseconds per loop");
+    Serial.print("R:"); Serial.print((micros() - current_time)); Serial.println(" µs for this loop.");
   }
 }
 
 
-
-
-
 //////////////////////////////////////////////// START Tx and Rx Functions /////////////////////////////////////////////////////////////////////////
 void xbeeReceive() {
+  /*
+   * First two chars indicate content of received message, and what to do with it.
+   * Currently only J: is a recongized transmission prefix identifying itself as a joystick transmission.
+   * Change state of topobot motors in response to received joystick message. 
+   */
   static char rx_buffer[128]; // Must be static/global or chars go missing
-  static short idx = 0; // Must be static/global or chars go missing
+  static short idx = 0;       // Must be static/global or chars go missing
   while (Serial.available()) {
-    char c = Serial.read();
+    char c = Serial.read();   // Read incoming message byte-by-byte and FIFO
     
-    if (c == '\n') {
-      // rx_buffer has been filled with one line, not including the final \n character
-      // First two chars indicate content of received message, and what to do with it.
-      if (rx_buffer[0] == 'J' && rx_buffer[1] == ':') {
-        //Joystick transmission takes the form J:d where d represents the motor state value to be assumed
-        sscanf(rx_buffer + 2, "%d", &joy_direc); //ignore leading "J:" and "," seperates the values
-        steerManualPivot(joy_direc);
+    if (c == '\n') { // transmissions should end with "\n"
+      if (rx_buffer[0] == 'J' && rx_buffer[1] == ':') {  // joystick transmission prefix
+        //ignore leading two chars "J:" and trailing number fills joy_direc pointer
+        sscanf(rx_buffer + 2, "%d", &joy_direc); 
+        steerManualPivot(joy_direc);  // change state of topobot motors (stop, forward, backward, pivot cwise, pivot ccwise)
         //Serial.print("R:joy_direc = " ); Serial.println(joy_direc);
       }
-      rx_buffer[0] = '\0'; // \0 acts like endcaps that seals rx_buffer, so setting 0th element to \0 creates an "empty" buffer.
+      rx_buffer[0] = '\0'; // Prevent reads into invalid memory. \0 acts like endcaps that seals rx_buffer, so setting 0th element to \0 creates an "empty" buffer.
       idx = 0;
     }
     else if (c != '\r' && idx < 128 - 1) { // Sometimes arduino transmissions end in \r\n. Ensure \r never gets included.
       rx_buffer[idx] = c;
       idx++;
-      rx_buffer[idx] = '\0'; // If idx is last index then idx++ is \0, so that even if there is valid data waiting in memory past that, we still top at idx++
+      rx_buffer[idx] = '\0'; // If idx is last index then idx++ is \0, to prevent accidental reads beyond where we've written
     }
   }
 }
 
 void xbeeTransmit() {
-  // Format transmission as "E:P,R,Y/n" where P,R,Y are Euler angles rounded to 2 decimal places.
-  char tx_buffer[48]; //Max chars in transmission is ~5(E:,\n)+7(-360.00 is max size)*3(3 angles) = 24 so double it to be safe.
+  /*
+   * Format transmission as "E:P,R,Y/n" where P,R,Y are Euler angles rounded to 2 decimal places.
+   * Unless topobot not moving linearly, then send 0.0 for all angles.
+   * This makes dummy transmissions obvious.
+   */
+  char tx_buffer[48]; //Max chars in transmission is ~5(E:,\n) + 7(-360.00 is max size)*3(3 angles) = 24 chars so double it to be safe.
   char p[8], r[8], y[8];
   if (topobot_traveling) {
     dtostrf(imu_pitch, 0, 2, p); // convert floats to strings with 2 decimal point precision
     dtostrf(imu_roll, 0, 2, r);
     dtostrf(imu_yaw, 0, 2, y);
-    sprintf(tx_buffer, "E:%s,%s,%s\n", p, r, y); //sprintf automatically writes stop char \0 at end.
+    sprintf(tx_buffer, "E:%s,%s,%s\n", p, r, y); // sprintf automatically writes stop char \0 at end.
   } else {sprintf(tx_buffer, "E:0.0,0.0,0.0\n");}
   Serial.print(tx_buffer);
 }
@@ -153,50 +176,50 @@ void xbeeTransmit() {
 
 
 //////////////////////////////////////////////// START Steering Functions /////////////////////////////////////////////////////////////////////////
-// If abs(x)>abs(y) and x>0 go forward or if x<0 go backward until conditions not met.
-// If abs(x)<abs(y) and y>0 pivot right 180deg or if y<0 pivot left 180deg. Use IMU yaw to determine heading.
-
 
 void steerManualPivot(int joy_direc) {
+  /*
+   * Called when a message like "J:joy_direc" is received over xbee
+   * Change topobot motor state depending on joy_direc value.
+   */
   const int pivot_pwm = 175;    // pivot slower than max speed to prevent skittering
   const int straight_pwm = 255; // maximum speed of motors when going straight. Forces constant velocity so distance traveled is calculable from kinematics
 
-  // 1. Stop traveling
+  // 0. Stop traveling
   if (joy_direc == 0) {
-    motorDrive(motor_left, 0);  // stop motor without brakes
-    motorDrive(motor_right, 0);
-    topobot_traveling = false; // Prevent transmitting euler angles
+    motorDrive(motor_left, 0, motor_right, 0);   // stop motor without brakes
+    topobot_traveling = false;                   // Prevent transmitting euler angles
   }
   
-  // 2. Travel straight forward/backward at constant velocity
+  // 1-2. Travel straight forward/backward at constant velocity
   else if (joy_direc == 1 or joy_direc == 2) { // Should maybe include a ramp up to maximum forward pwm
-    int travel_dir = 1; // Move forward...
-    if (joy_direc == 2) {travel_dir = -1;} // ... or backward
+    int motor_speed = 1 * straight_pwm;                     // Move forward...
+    if (joy_direc == 2) {travel_dir = -1 * straight_pwm;}   // ... or backward
 
-    motorDrive(motor_left, travel_dir * straight_pwm); // turn on motors
-    motorDrive(motor_right, travel_dir * straight_pwm);
-    topobot_traveling = true; // Resume transmitting euler angles
+    motorDrive(motor_left, motor_speed, motor_right, motor_speed);  // turn on motors
+    topobot_traveling = true;                                       // Resume transmitting euler angles
   }
   
-  // 3. Pivot while joystick is mostly left/right.
+  // 3-4. Pivot while joystick is mostly left/right.
   else if (joy_direc == 3 or joy_direc == 4) {
     if (joy_direc == 3) {
-      motorBrake(motor_right);
-      motorDrive(motor_left, pivot_pwm);
+      motorBrake(motor_right);             // Brake one wheel...
+      motorDrive(motor_left, pivot_pwm);   // ... and drive the other
     } else {
-      motorBrake(motor_left);
-      motorDrive(motor_right, pivot_pwm);
+      motorBrake(motor_left);              // Brake one wheel...
+      motorDrive(motor_right, pivot_pwm);  // ... and drive the other
     }
     topobot_traveling = false; // Prevent transmitting euler angles
   }
-  Serial.print("L:tt"); Serial.println(topobot_traveling); 
+  Serial.print("R:Euler Transmit "); Serial.println(topobot_traveling); 
 }
 
 void motorDrive(const Motor &m, int motor_speed) {
   // Positive speed = move topobot forward for either motor; motor_right is mounted mirrored.
   bool forward = (motor_speed >= 0);
   
-  if (m.spd == motor_left.spd) { // Identify motor, and if hbridge should be configd normal or mirrored.
+  // Identify motor, thus if hbridge should be configd normal or mirrored.
+  if (m.spd == motor_left.spd) { 
     digitalWrite(m.in1, forward);
     digitalWrite(m.in2, !forward);
   }
@@ -208,6 +231,11 @@ void motorDrive(const Motor &m, int motor_speed) {
   analogWrite(m.spd, abs(motor_speed));
 }
 
+void motorDrive(const Motor &m1, int motor_speed1, const Motor &m2, int motor_speed2) {
+  motorDrive(m1, motor_speed1);
+  motorDrive(m2, motor_speed2);
+}
+
 void motorBrake(const Motor &m) {
   // activate dynamic braking
   digitalWrite(m.in1, HIGH);
@@ -215,9 +243,9 @@ void motorBrake(const Motor &m) {
   analogWrite(m.spd, 255);
 }
 
-void motorBrake(const Motor &a, const Motor &b) {
-  motorBrake(a);
-  motorBrake(b);
+void motorBrake(const Motor &m1, const Motor &m2) {
+  motorBrake(m1);
+  motorBrake(m2);
 }
 
 //////////////////////////////////////////////// END Steering Functions ----------------------------------------------------------------------
@@ -229,7 +257,10 @@ void motorBrake(const Motor &a, const Motor &b) {
 //////////////////////////////////////////////// START IMU Functions /////////////////////////////////////////////////////////////////////////
 
 void updateTopobotEulerAngles(bool talk_to_me) {
-  // Get accel and gyro data from IMU. Calculate angles from trigonometry fo accel and integrating gyro.
+  /*
+   *   Get accel and gyro data from IMU. 
+   *   Calculate angles from accel using trigonometry and gyro by integrating.
+   */
   // Uses a simple complimentary filter, could maybe improve this by replacing with Kalman filter.
   sensors_event_t a, g, temp;
   mpu.getEvent(&a, &g, &temp);
@@ -241,19 +272,18 @@ void updateTopobotEulerAngles(bool talk_to_me) {
   float dt = (now - last_imu_meas) * 1e-6; // convert dt to seconds to convert gyro from veloctity to distance
   last_imu_meas = now;
 
-  float ax = a.acceleration.x;
-  float ay = a.acceleration.y;
-  float az = a.acceleration.z;
+  float ax = a.acceleration.x; float ay = a.acceleration.y; float az = a.acceleration.z;
 
-  // Calculate Euler angle (i.e. pitch) for accel and gyro independantly
-  // Define counter clockwise rotation with right hand rule as positive rotation: apply -1 to pitch after filtering
+  // First calculate Euler angles for accel and gyro independantly
+  // Define counter clockwise rotation as positive rotation via right hand rule
   float accel_pitch = -atan2(ay, sqrt(ax * ax + az * az)) * rad_to_deg;
-  float accel_roll  = atan2(ax, sqrt(ay * ay + az * az)) * rad_to_deg;
+  float accel_roll  =  atan2(ax, sqrt(ay * ay + az * az)) * rad_to_deg;
   float gyro_pitch = -(g.gyro.x - gyro_bias_x) * dt * rad_to_deg;
-  float gyro_roll  = (g.gyro.y - gyro_bias_y) * dt * rad_to_deg;
-  float gyro_yaw   = (g.gyro.z - gyro_bias_z) * dt * rad_to_deg;
+  float gyro_roll  =  (g.gyro.y - gyro_bias_y) * dt * rad_to_deg;
+  float gyro_yaw   =  (g.gyro.z - gyro_bias_z) * dt * rad_to_deg;
 
-  // Complementary filter (alpha close to 1 trusts the gyro in the short term)
+  // Complementary filter (alpha closer to 1 trusts the gyro in the short term)
+  // Should tune alpha based on error analysis of gyro vs error of accel. 0.98 is just a first guess
   const float alpha = 0.98;
   //gyro terms might need a - sign. Check hardware if gyro and accel agree.
   imu_pitch = ( alpha * (imu_pitch + gyro_pitch)  +  (1 - alpha) * accel_pitch );
@@ -261,8 +291,6 @@ void updateTopobotEulerAngles(bool talk_to_me) {
 
   // Yaw: gyro integration only. The accelerometer can't observe rotation about gravity.
   imu_yaw += gyro_yaw;
-  if (imu_yaw > 180)  {imu_yaw -= 360;}      // Since yaw is only used for pivoting 180,
-  else if (imu_yaw < -180) {imu_yaw += 360;} // measure yaw over [-180, 180]
 
   if (talk_to_me) {
     Serial.print("pitch (accel / filtered): ");
@@ -276,8 +304,14 @@ void updateTopobotEulerAngles(bool talk_to_me) {
   }
 }
 
-// Call once at startup with topobot stationary. 
 void calibrateGyro(int samples, bool talk_to_me) {
+  /* 
+   *  Call once at startup with topobot stationary and on level surface. 
+   *  Take the average of samples gyro measurements as the bias for each axis.
+   *  During runtime measurements, apply these biases to gyro results. 
+   *  Give status updates every 25% of the way through calibration. 
+   */
+   
   sensors_event_t a, g, temp;
   int mod = int(samples/4);
   float sum_gx = 0, sum_gy = 0, sum_gz = 0;
@@ -290,7 +324,8 @@ void calibrateGyro(int samples, bool talk_to_me) {
       Serial.print("R:Gyro calibrating: "); Serial.print(i); Serial.print("/"); Serial.print(samples); Serial.println("...");
     }
   }
-  gyro_bias_x = sum_gx / samples; // Take the average of samples gyro measurements as the bias from 0
+  // Take the average of samples gyro measurements as the bias from true 0
+  gyro_bias_x = sum_gx / samples; 
   gyro_bias_y = sum_gy / samples;
   gyro_bias_z = sum_gz / samples;
 }
@@ -298,6 +333,9 @@ void calibrateGyro(int samples, bool talk_to_me) {
 //////////////////////////////////////////////// END IMU Functions ----------------------------------------------------------------------
 
 
+
+
+///////////////////////// YE BE HEADIN OFF THE MAP. BEWARE, HERE THERE BE BUGS. ////////////////////////////////////
 
 /*
 

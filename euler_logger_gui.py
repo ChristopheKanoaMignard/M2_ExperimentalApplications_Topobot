@@ -85,7 +85,7 @@ class SerialReader(QThread):
                         else:
                             if prev_time is not None and (pitch, roll, yaw) != (0, 0, 0):   # 0,0,0 means topobot_traveling==false
                                 step = speed_cm_s * (t - prev_time)
-                                distance += step
+                                distance += step * math.cos(math.radians(pitch))
                                 elevation += step * math.sin(math.radians(pitch))
                                 dt = t - prev_time
                                 plot_time += dt 
@@ -178,8 +178,8 @@ class MainWindow(QMainWindow):
         self.plt.setBackground(background=pg.mkColor(250,250,150))
         self.plt.showGrid(x=True, y=True)
         self.plt.addLegend()
-        self.line_pitch = self.plt.plot(pen=pg.mkPen('b', width=2), name='pitch')
-        self.line_roll = self.plt.plot(pen=pg.mkPen('r', width=2), name='roll')
+        self.line_pitch = self.plt.plot(pen=pg.mkPen('b', width=3), name='pitch')
+        self.line_roll = self.plt.plot(pen=pg.mkPen('r', width=3), name='roll')
         self.pitchs = []
         self.rolls = []
         layout_outputs.addWidget(self.plt, stretch=2)
@@ -194,14 +194,12 @@ class MainWindow(QMainWindow):
         self.plt_elev.setTitle('Elevation Profile')
         self.plt_elev.setLabel('left', 'elevation (cm)')
         self.plt_elev.setLabel('bottom', 'distance traveled (cm)')
-        self.plt_elev.setBackground(background=pg.mkColor(200,200,200))
+        self.plt_elev.setBackground(background=pg.mkColor(250,250,150))
         self.plt_elev.showGrid(x=True, y=True)
-        self.line_elev = self.plt_elev.plot(pen=pg.mkPen('g', width=2))
+        self.line_elev = self.plt_elev.plot(pen=pg.mkPen('m', width=3))
         self.distances, self.elevations = [], []
         self.prev_time = None
         layout_outputs.addWidget(self.plt_elev, stretch=2)
-        
-        
         
         widget_frame = QWidget()    # holds all other widgets and is set as central widget of the window
         widget_frame.setLayout(layout_h) #layout_h holds both the other layouts side by side
